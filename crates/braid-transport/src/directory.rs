@@ -108,6 +108,27 @@ impl PeerDirectory {
         }
     }
 
+    // Telemetry arrives every three seconds. It proves liveness, but does not
+    // reset the direct-path retry deadline established by the last fallback.
+    pub(crate) fn record_relay_rx(&self, node_id: NodeId, url: &str) {
+        if let Ok(mut map) = self.inner.write() {
+            if let Some(peer) = map.get_mut(&node_id) {
+                let now = Utc::now();
+                peer.last_seen = now;
+                if peer.link_quality.path_type != LocalityTier::Relayed {
+                    peer.link_quality = LinkQuality {
+                        path_type: LocalityTier::Relayed,
+                        rtt_ms: 45,
+                        est_mbps: 25.0,
+                        metered: false,
+                        active_endpoint: Some(url.to_owned()),
+                        measured_at: now,
+                    };
+                }
+            }
+        }
+    }
+
     pub fn get(&self, node_id: &NodeId) -> Option<PeerNetInfo> {
         self.inner.read().ok()?.get(node_id).cloned()
     }
@@ -137,5 +158,26 @@ pub fn is_private_lan_ip(ip: std::net::IpAddr) -> bool {
             v4.is_private() || v4.is_loopback() || v4.is_link_local()
         }
         std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_traffic_keeps_peer_live_without_postponing_quic_retry() {
+        let dir = PeerDirectory::new();
+        let id = NodeId::from_bytes([3; 32]);
+        let mut peer = PeerNetInfo::new(id, "peer", "home");
+        let earlier = Utc::now() - chrono::Duration::seconds(35);
+        peer.last_seen = earlier;
+        peer.link_quality.path_type = LocalityTier::Relayed;
+        peer.link_quality.measured_at = earlier;
+        dir.upsert_peer(peer);
+        dir.record_relay_rx(id, "wss://relay.example.com/ws");
+        let observed = dir.get(&id).unwrap();
+        assert!(observed.last_seen > earlier);
+        assert_eq!(observed.link_quality.measured_at, earlier);
     }
 }

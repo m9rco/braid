@@ -136,17 +136,7 @@ impl MeshRouter {
                     if !relay_verifier.is_allowed(from) {
                         continue;
                     }
-                    dir_relay.update_link_quality(
-                        from,
-                        LinkQuality {
-                            path_type: LocalityTier::Relayed,
-                            rtt_ms: 45,
-                            est_mbps: 25.0,
-                            metered: false,
-                            active_endpoint: Some(url.clone()),
-                            measured_at: Utc::now(),
-                        },
-                    );
+                    dir_relay.record_relay_rx(from, &url);
                     let _ = ev_relay.send(IncomingMeshEvent {
                         from,
                         path_type: LocalityTier::Relayed,
