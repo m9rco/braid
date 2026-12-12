@@ -1,0 +1,15 @@
+# Semi-Trusted Rented Cloud GPU / VPS Policy (TrustTier = compute_only)
+# Allows stateless LLM inference only; disables shell, CLI agents, and shared memory sync.
+
+allow_shell = false
+allow_cli_agents = false
+allow_llm_proxy = true
+allow_wake_on_lan = false
+
+allowed_workdirs = []
+denied_command_patterns = ["*"]
+hitl_required_patterns = []
+
+max_concurrent_slots = 8
+p2_min_idle_secs = 0
+p2_max_cpu_pct = 90.0

@@ -1,0 +1,42 @@
+[package]
+name = "braid-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "braidd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+braid-adapters.workspace = true
+braid-cas.workspace = true
+braid-crypto.workspace = true
+braid-proto.workspace = true
+braid-scheduler.workspace = true
+braid-state.workspace = true
+braid-telemetry.workspace = true
+braid-transport.workspace = true
+chrono.workspace = true
+clap.workspace = true
+dirs.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+braid-relay.workspace = true
+tempfile.workspace = true

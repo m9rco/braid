@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+.env
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.braid/
+apps/ios/.build/
+apps/android/.gradle/
+apps/android/app/build/
+apps/android/local.properties

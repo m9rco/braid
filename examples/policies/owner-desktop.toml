@@ -1,0 +1,28 @@
+# Personal Owner Device Policy (e.g. Work Mac / Home Mac / Home Windows)
+# Enforces human-polite idle harvesting and HITL gates for destructive actions.
+
+allow_shell = true
+allow_cli_agents = true
+allow_llm_proxy = true
+allow_wake_on_lan = true
+
+# Optional: restrict remote tasks to specific workspace roots (empty = unrestricted)
+allowed_workdirs = []
+
+denied_command_patterns = [
+  "rm -rf /",
+  "mkfs",
+  "dd if=",
+  ":(){:|:&};:",
+]
+
+hitl_required_patterns = [
+  "git push --force",
+  "git reset --hard",
+  "rm -rf",
+  "docker system prune",
+]
+
+max_concurrent_slots = 3
+p2_min_idle_secs = 180
+p2_max_cpu_pct = 55.0

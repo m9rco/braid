@@ -1,0 +1,118 @@
+{
+  "dag_id": "dag_cross_platform_ship_001",
+  "name": "Cross-Platform Multi-Agent Verification",
+  "fail_fast": true,
+  "nodes": [
+    {
+      "id": "env_check_node_a",
+      "depends_on": [],
+      "task": {
+        "task_id": "tsk_env_a",
+        "dag_id": "dag_cross_platform_ship_001",
+        "title": "Inspect host toolchain on idle node",
+        "priority": "p1_async",
+        "semantics": "idempotent",
+        "workload": {
+          "kind": "compute_job",
+          "command": "uname",
+          "args": ["-a"],
+          "workdir": null,
+          "git_bundle": null,
+          "base_commit": null,
+          "env": {}
+        },
+        "constraints": {
+          "required_platform": null,
+          "target_node": null,
+          "preferred_zone": "home",
+          "required_capabilities": ["shell"],
+          "min_ram_mb": null,
+          "min_vram_mb": null,
+          "preferred_model": null,
+          "required_trust_tier": "owner",
+          "allow_metered": false,
+          "max_cost_tier": null,
+          "input_artifacts": []
+        },
+        "timeout_secs": 120,
+        "max_retries": 1,
+        "require_hitl": false,
+        "attach_memory_namespaces": ["global"]
+      }
+    },
+    {
+      "id": "rust_version_check",
+      "depends_on": [],
+      "task": {
+        "task_id": "tsk_rust_ver",
+        "dag_id": "dag_cross_platform_ship_001",
+        "title": "Verify Rust compiler version in parallel",
+        "priority": "p1_async",
+        "semantics": "idempotent",
+        "workload": {
+          "kind": "compute_job",
+          "command": "rustc",
+          "args": ["--version"],
+          "workdir": null,
+          "git_bundle": null,
+          "base_commit": null,
+          "env": {}
+        },
+        "constraints": {
+          "required_platform": null,
+          "target_node": null,
+          "preferred_zone": null,
+          "required_capabilities": ["cargo"],
+          "min_ram_mb": null,
+          "min_vram_mb": null,
+          "preferred_model": null,
+          "required_trust_tier": "owner",
+          "allow_metered": false,
+          "max_cost_tier": null,
+          "input_artifacts": []
+        },
+        "timeout_secs": 120,
+        "max_retries": 1,
+        "require_hitl": false,
+        "attach_memory_namespaces": ["global"]
+      }
+    },
+    {
+      "id": "fan_in_summary",
+      "depends_on": ["env_check_node_a", "rust_version_check"],
+      "task": {
+        "task_id": "tsk_fan_in_summary",
+        "dag_id": "dag_cross_platform_ship_001",
+        "title": "Finalize cross-node verification summary",
+        "priority": "p0_interactive",
+        "semantics": "idempotent",
+        "workload": {
+          "kind": "compute_job",
+          "command": "echo",
+          "args": ["All parallel cross-platform checks succeeded!"],
+          "workdir": null,
+          "git_bundle": null,
+          "base_commit": null,
+          "env": {}
+        },
+        "constraints": {
+          "required_platform": null,
+          "target_node": null,
+          "preferred_zone": null,
+          "required_capabilities": ["shell"],
+          "min_ram_mb": null,
+          "min_vram_mb": null,
+          "preferred_model": null,
+          "required_trust_tier": "owner",
+          "allow_metered": false,
+          "max_cost_tier": null,
+          "input_artifacts": []
+        },
+        "timeout_secs": 60,
+        "max_retries": 0,
+        "require_hitl": false,
+        "attach_memory_namespaces": ["global"]
+      }
+    }
+  ]
+}

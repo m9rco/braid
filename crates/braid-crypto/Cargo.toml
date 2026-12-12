@@ -1,0 +1,32 @@
+[package]
+name = "braid-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+braid-proto.workspace = true
+chacha20poly1305.workspace = true
+chrono.workspace = true
+ed25519-dalek = { workspace = true, features = ["pkcs8"] }
+hex.workspace = true
+qrcode.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+regex.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+x25519-dalek.workspace = true
+x509-parser.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

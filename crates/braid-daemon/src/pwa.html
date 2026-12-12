@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#0b1120" />
+  <link rel="manifest" href="./manifest.json" />
+  <title>Braid · Compute Mesh</title>
+  <style>
+    :root {
+      --bg: #0b1120; --card: #111b31; --border: #1e293b;
+      --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8;
+      --ok: #22c55e; --warn: #f59e0b; --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg); color: var(--text); padding: 16px; max-width: 1120px; margin: 0 auto;
+    }
+    header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin-bottom: 18px; }
+    h1 { margin: 0; font-size: 1.35rem; letter-spacing: 0.02em; display: flex; align-items: center; gap: 8px; }
+    .badge { font-size: 0.72rem; padding: 3px 8px; border-radius: 999px; font-weight: 600; background: #1e293b; color: var(--accent); }
+    .badge.lan { background: rgba(34,197,94,.16); color: #4ade80; }
+    .badge.wan { background: rgba(56,189,248,.16); color: #38bdf8; }
+    .badge.relay { background: rgba(245,158,11,.16); color: #fbbf24; }
+    .badge.danger { background: rgba(239,68,68,.18); color: #f87171; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px; }
+    .card h2 { margin: 0 0 10px; font-size: 0.95rem; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 6px 0; font-size: 0.88rem; }
+    .bar { height: 7px; border-radius: 99px; background: #1e293b; overflow: hidden; margin: 4px 0 8px; }
+    .bar > div { height: 100%; background: linear-gradient(90deg, #38bdf8, #818cf8); transition: width .3s; }
+    button {
+      background: #1e293b; color: var(--text); border: 1px solid #334155;
+      padding: 8px 12px; border-radius: 9px; cursor: pointer; font-weight: 600; font-size: 0.84rem;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    button.ok { background: #15803d; border-color: #22c55e; color: #fff; }
+    button.danger { background: #b91c1c; border-color: #ef4444; color: #fff; }
+    button.active { background: #0ea5e9; color: #0b1120; border-color: #38bdf8; }
+    input, select, textarea {
+      width: 100%; background: #0f172a; color: var(--text); border: 1px solid #334155;
+      border-radius: 8px; padding: 8px 10px; font-size: 0.88rem; margin-bottom: 8px;
+    }
+    pre { background: #020617; padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 0.78rem; margin: 6px 0; max-height: 180px; }
+    .modes { display: flex; gap: 6px; }
+    .muted { color: var(--muted); font-size: 0.8rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Braid Mesh <span id="nodeZone" class="badge">...</span></h1>
+      <div id="nodeMeta" class="muted">Connecting to braidd...</div>
+    </div>
+    <div class="modes">
+      <button id="mAuto" onclick="setMode('auto')">Auto</button>
+      <button id="mHarvest" onclick="setMode('harvest')">Harvest</button>
+      <button id="mDnd" onclick="setMode('dnd')">DND</button>
+      <button onclick="openPair()">QR Pair</button>
+    </div>
+  </header>
+
+  <section id="approvalsBox" style="display:none;margin-bottom:16px;">
+    <div class="card" style="border-color:#f59e0b;">
+      <h2>Pending HITL Approvals</h2>
+      <div id="approvalsList"></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="grid" id="nodesGrid"></div>
+  </section>
+
+  <section class="grid">
+    <div class="card">
+      <h2>Dispatch Across Mesh</h2>
+      <select id="taskKind">
+        <option value="compute_job">Shell / Build Job</option>
+        <option value="agent_task">CLI Agent (Claude / Codex / Hermes)</option>
+      </select>
+      <input id="taskTitle" placeholder="Task title (e.g. Run Rust tests on idle node)" />
+      <input id="taskCmd" placeholder="Command (e.g. uname) or Agent name (claude)" value="uname" />
+      <input id="taskArgs" placeholder="Args (space separated) or Agent prompt" value="-a" />
+      <select id="taskPrio">
+        <option value="p1_async">P1 Async Parallel</option>
+        <option value="p0_interactive">P0 Interactive</option>
+        <option value="p2_scavenger">P2 Idle Scavenger</option>
+      </select>
+      <button class="primary" style="width:100%" onclick="dispatchTask()">Dispatch Smartly</button>
+      <div id="dispatchMsg" class="muted" style="margin-top:8px;"></div>
+    </div>
+
+    <div class="card">
+      <h2>Recent Mesh Tasks</h2>
+      <div id="tasksList"></div>
+    </div>
+  </section>
+
+  <div id="qrModal" class="card" style="display:none;margin-top:12px;">
+    <h2>Pair New Device (Mac / Win / Android / iOS)</h2>
+    <div id="qrSvg" style="background:#fff;display:inline-block;padding:10px;border-radius:10px;"></div>
+    <pre id="qrUri"></pre>
+    <button onclick="document.getElementById('qrModal').style.display='none'">Close</button>
+  </div>
+
+<script>
+async function refresh() {
+  const [st, tk, ap] = await Promise.all([
+    fetch('./api/v1/status').then(r => r.json()),
+    fetch('./api/v1/tasks').then(r => r.json()),
+    fetch('./api/v1/approvals').then(r => r.json()),
+  ]);
+
+  document.getElementById('nodeZone').textContent = `${st.zone} · ${st.nodes.length} nodes`;
+  document.getElementById('nodeMeta').textContent =
+    `${st.display_name} (${st.local_node_id.slice(0,12)}) · QUIC ${st.quic_addr} · OpenAI Pool: /v1` +
+    (st.public_wan_addr ? ` · WAN ${st.public_wan_addr}` : '');
+
+  ['Auto','Harvest','Dnd'].forEach(m => {
+    const el = document.getElementById('m'+m);
+    el.className = st.politeness_mode === m.toLowerCase() ? 'active' : '';
+  });
+
+  // Approvals
+  const pending = (ap.approvals || []).filter(a => a.decision === 'pending' && /^apr_[a-zA-Z0-9_-]+$/.test(a.approval_id));
+  const box = document.getElementById('approvalsBox');
+  box.style.display = pending.length ? 'block' : 'none';
+  document.getElementById('approvalsList').innerHTML = pending.map(a => `
+    <div style="border-top:1px solid #1e293b;padding-top:10px;margin-top:10px;">
+      <div class="row"><strong>${esc(a.title)}</strong><span class="badge danger">${esc(a.risk_level)}</span></div>
+      <div class="muted">${esc(a.summary)}</div>
+      ${a.diff_preview ? `<pre>${esc(a.diff_preview)}</pre>` : ''}
+      <div style="display:flex;gap:8px;margin-top:8px;">
+        <button class="ok" onclick="decide('${a.approval_id}','approved')">Approve</button>
+        <button class="danger" onclick="decide('${a.approval_id}','rejected')">Reject</button>
+      </div>
+    </div>
+  `).join('');
+
+  // Nodes
+  document.getElementById('nodesGrid').innerHTML = st.nodes.map(n => {
+    const t = n.telemetry;
+    const ramUsed = t.total_ram_mb ? Math.round(((t.total_ram_mb - t.available_ram_mb) / t.total_ram_mb) * 100) : 0;
+    const linkCls = n.link.path_type === 'lan_direct' ? 'lan' : n.link.path_type === 'wan_direct' ? 'wan' : 'relay';
+    const gpuStr = (t.gpus || []).map(g => `${g.backend.toUpperCase()} ${Math.round(g.free_vram_mb/1024)}/${Math.round(g.total_vram_mb/1024)}GB`).join(', ') || 'CPU only';
+    const models = (t.warm_models || []).map(m => m.name + (m.loaded_in_memory ? '★' : '')).join(', ') || 'none';
+    const agents = (t.agents || []).map(a => a.name).join(', ') || 'shell';
+    return `
+      <div class="card">
+        <div class="row">
+          <strong>${esc(t.display_name)} ${n.is_local ? '(this)' : ''}</strong>
+          <span class="badge ${linkCls}">${esc(n.link.path_type)} · ${n.link.rtt_ms}ms</span>
+        </div>
+        <div class="muted">${esc(t.platform)}/${esc(t.arch)} · zone:${esc(t.zone)} · trust:${esc(t.trust_tier)} · idle:${t.user_idle_secs}s</div>
+        <div class="row"><span>CPU (${t.cpu_cores}c)</span><span>${t.cpu_usage_pct.toFixed(0)}%</span></div>
+        <div class="bar"><div style="width:${Math.min(100,t.cpu_usage_pct)}%"></div></div>
+        <div class="row"><span>RAM (${(t.available_ram_mb/1024).toFixed(1)}GB free)</span><span>${ramUsed}%</span></div>
+        <div class="bar"><div style="width:${ramUsed}%"></div></div>
+        <div class="muted">GPU: ${esc(gpuStr)} · Slots: ${t.active_tasks}/${t.max_slots} · Mode: ${esc(t.politeness_mode)}</div>
+        <div class="muted">Agents: ${esc(agents)}</div>
+        <div class="muted">Models: ${esc(models)}</div>
+      </div>
+    `;
+  }).join('');
+
+  // Tasks
+  document.getElementById('tasksList').innerHTML = (tk.tasks || []).slice(0, 8).map(t => `
+    <div style="border-bottom:1px solid #1e293b;padding:8px 0;">
+      <div class="row">
+        <strong>${esc(t.spec.title)}</strong>
+        <span class="badge">${esc(t.status)}</span>
+      </div>
+      <div class="muted">${esc(t.spec.task_id)} · prio:${esc(t.spec.priority)} · node:${t.assigned_node ? t.assigned_node.slice(0,10) : 'pending'}</div>
+      ${t.result && t.result.stdout ? `<pre>${esc(t.result.stdout.slice(0, 400))}</pre>` : ''}
+      ${t.error ? `<div style="color:#f87171;font-size:0.78rem;">${esc(t.error)}</div>` : ''}
+    </div>
+  `).join('') || '<div class="muted">No tasks yet.</div>';
+}
+
+async function setMode(mode) {
+  await fetch('./api/v1/mode', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({mode}) });
+  refresh();
+}
+async function decide(id, decision) {
+  await fetch(`./api/v1/approvals/${id}/decide`, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({decision}) });
+  refresh();
+}
+async function openPair() {
+  const data = await fetch('./api/v1/pair').then(r => r.json());
+  document.getElementById('qrSvg').innerHTML = data.svg_qr;
+  document.getElementById('qrUri').textContent = data.uri;
+  document.getElementById('qrModal').style.display = 'block';
+}
+async function dispatchTask() {
+  const kind = document.getElementById('taskKind').value;
+  const title = document.getElementById('taskTitle').value || 'Quick Mesh Task';
+  const cmd = document.getElementById('taskCmd').value.trim();
+  const argStr = document.getElementById('taskArgs').value.trim();
+  const priority = document.getElementById('taskPrio').value;
+  const workload = kind === 'agent_task'
+    ? { kind: 'agent_task', adapter: cmd || 'claude', prompt: argStr, workdir: null, git_bundle: null, base_commit: null, max_turns: 15, extra_args: [] }
+    : { kind: 'compute_job', command: cmd || 'echo', args: argStr ? argStr.split(/\s+/) : [], workdir: null, git_bundle: null, base_commit: null, env: {} };
+  const payload = {
+    task_id: 'tsk_' + Date.now(),
+    dag_id: null, title, priority, semantics: 'idempotent', workload,
+    constraints: { required_platform: null, target_node: null, preferred_zone: null, required_capabilities: [], min_ram_mb: null, min_vram_mb: null, preferred_model: null, required_trust_tier: 'owner', allow_metered: false, max_cost_tier: null, input_artifacts: [] },
+    timeout_secs: 300, max_retries: 1, require_hitl: false, attach_memory_namespaces: ['global']
+  };
+  const r = await fetch('./api/v1/tasks', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(payload) });
+  const j = await r.json();
+  document.getElementById('dispatchMsg').textContent = r.ok ? `Queued ${j.task.spec.task_id}` : JSON.stringify(j);
+  refresh();
+}
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+refresh();
+setInterval(refresh, 2500);
+</script>
+</body>
+</html>
