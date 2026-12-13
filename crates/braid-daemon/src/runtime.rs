@@ -529,8 +529,38 @@ impl BraidDaemon {
                 lease,
                 memory_context,
             } => {
-                let verdict = evaluate_policy(&self.policy, &spec);
-                if let PolicyVerdict::Deny(reason) = verdict {
+                if lease.issued_by != from || lease.owner_node != self.node_id()
+                    || lease.task_id != spec.task_id || lease.lease_id.is_empty()
+                    || lease.expires_at <= Utc::now()
+                    || spec.constraints.target_node.is_some_and(|id| id != self.node_id())
+                    || spec.require_hitl
+                {
+                    return Some(WireMessage::TaskAck {
+                        task_id: spec.task_id,
+                        lease_id: lease.lease_id,
+                        accepted: false,
+                        reason: Some("dispatch requires a valid assignment and approval".into()),
+                    });
+                }
+                let rejected = match evaluate_policy(&self.policy, &spec) {
+                    PolicyVerdict::Allow => None,
+                    PolicyVerdict::Deny(reason) => Some(reason),
+                    PolicyVerdict::RequireHitl(reason) => {
+                        // A worker can have a stricter policy than the submitting node.
+                        // A cleared flag alone is not proof of a matching decision.
+                        let preview = serde_json::to_string_pretty(&spec.workload).ok();
+                        let approved = preview.is_some() && self.state.list_approvals()
+                            .is_ok_and(|records| records.iter().any(|a| {
+                                a.requested_by == from
+                                    && a.task_id.as_ref() == Some(&spec.task_id)
+                                    && a.decision == HitlDecision::Approved
+                                    && a.decided_by.is_some()
+                                    && a.diff_preview == preview
+                            }));
+                        (!approved).then(|| format!("worker HITL approval required: {reason}"))
+                    }
+                };
+                if let Some(reason) = rejected {
                     return Some(WireMessage::TaskAck {
                         task_id: spec.task_id,
                         lease_id: lease.lease_id,
@@ -562,10 +592,14 @@ impl BraidDaemon {
                     d.active_local_tasks.fetch_sub(1, Ordering::SeqCst);
 
                     let report = match res {
-                        Ok(result) => WireMessage::TaskComplete { result },
+                        Ok(result) => WireMessage::TaskComplete {
+                            result,
+                            lease_id: Some(lease.lease_id),
+                        },
                         Err(err) => WireMessage::TaskFailed {
                             task_id: spec.task_id.clone(),
                             node_id: d.node_id(),
+                            lease_id: Some(lease.lease_id),
                             error: err.to_string(),
                             needs_attention: spec.semantics == ExecutionSemantics::SideEffect,
                         },
@@ -576,8 +610,9 @@ impl BraidDaemon {
                 Some(ack)
             }
 
-            WireMessage::TaskComplete { result } => {
-                if let Ok(rec) = self.state.complete_task(result.clone()) {
+            WireMessage::TaskComplete { result, lease_id } => {
+                if result.executed_by != from { return None; }
+                if let Ok(rec) = self.state.complete_task_for_lease(result, lease_id.as_deref()) {
                     self.emit_event("task_completed", serde_json::to_value(&rec).unwrap_or_default());
                 }
                 None
@@ -587,9 +622,13 @@ impl BraidDaemon {
                 task_id,
                 error,
                 needs_attention,
-                ..
+                node_id,
+                lease_id,
             } => {
-                if let Ok(rec) = self.state.fail_task(&task_id, error, needs_attention) {
+                if node_id != from { return None; }
+                if let Ok(rec) = self.state.fail_task_for_lease(
+                    &task_id, error, needs_attention, from, lease_id.as_deref(),
+                ) {
                     self.emit_event("task_failed", serde_json::to_value(&rec).unwrap_or_default());
                 }
                 None
@@ -659,6 +698,9 @@ impl BraidDaemon {
             }
 
             WireMessage::HitlApprovalPush { record } => {
+                if record.requested_by != from || record.decision != HitlDecision::Pending {
+                    return None;
+                }
                 let _ = self.state.save_approval(&record);
                 self.emit_event("approval_requested", serde_json::to_value(&record).unwrap_or_default());
                 None
@@ -670,9 +712,14 @@ impl BraidDaemon {
                 decided_by,
                 comment,
             } => {
+                if decided_by != from || !self.state.list_peers().is_ok_and(|peers| {
+                    peers.iter().any(|p| p.node_id == from && !p.revoked && p.trust_tier == TrustTier::Owner)
+                }) {
+                    return None;
+                }
                 if let Ok(rec) = self
                     .state
-                    .decide_approval(&approval_id, decision, decided_by, comment)
+                    .decide_approval_on_node(&approval_id, decision, decided_by, comment, self.node_id())
                 {
                     self.emit_event("approval_decided", serde_json::to_value(&rec).unwrap_or_default());
                 }
@@ -785,7 +832,9 @@ impl BraidDaemon {
             for ready_node in ready {
                 let mut tspec = ready_node.task.clone();
                 tspec.dag_id = Some(dag.dag_id.clone());
-                let (rec, _) = self.submit_task(tspec).await?;
+                // Already accepted DAGs can wait for a named node to return without
+                // preventing unrelated tasks from being scheduled.
+                let (rec, _) = self.enqueue_with_policy(tspec).await?;
                 dag.node_task_ids
                     .insert(ready_node.id.clone(), rec.spec.task_id.clone());
                 node_statuses.insert(ready_node.id.clone(), rec.status);
@@ -801,7 +850,10 @@ impl BraidDaemon {
 
         // 3. Schedule Queued tasks
         let fresh_tasks = self.state.list_tasks(100)?;
-        let mut telemetries_vec: Vec<NodeTelemetry> = telemetries_map.values().cloned().collect();
+        let now = Utc::now();
+        let mut telemetries_vec: Vec<NodeTelemetry> = telemetries_map.values()
+            .filter(|n| n.node_id == self.node_id() || (now - n.timestamp).num_seconds() < 30)
+            .cloned().collect();
         let links = self.mesh.directory().link_qualities();
 
         // Count active tasks per node cleanly
@@ -863,7 +915,9 @@ impl BraidDaemon {
                 let d = self.clone();
                 let spec = task.spec.clone();
                 tokio::spawn(async move {
-                    let _ = d.state.mark_task_running(&spec.task_id);
+                    let Ok(running) = d.state.mark_task_running_for_lease(&spec.task_id, &lease.lease_id)
+                        else { return };
+                    if running.status != TaskStatus::Running { return; }
                     d.active_local_tasks.fetch_add(1, Ordering::SeqCst);
                     let local_models = d
                         .telemetries
@@ -876,7 +930,7 @@ impl BraidDaemon {
                     d.active_local_tasks.fetch_sub(1, Ordering::SeqCst);
                     match res {
                         Ok(result) => {
-                            if let Ok(rec) = d.state.complete_task(result) {
+                            if let Ok(rec) = d.state.complete_task_for_lease(result, Some(&lease.lease_id)) {
                                 d.emit_event(
                                     "task_completed",
                                     serde_json::to_value(&rec).unwrap_or_default(),
@@ -886,7 +940,9 @@ impl BraidDaemon {
                         Err(err) => {
                             let needs_attn = spec.semantics == ExecutionSemantics::SideEffect;
                             if let Ok(rec) =
-                                d.state.fail_task(&spec.task_id, err.to_string(), needs_attn)
+                                d.state.fail_task_for_lease(
+                                    &spec.task_id, err.to_string(), needs_attn, chosen, Some(&lease.lease_id),
+                                )
                             {
                                 d.emit_event(
                                     "task_failed",
@@ -900,31 +956,40 @@ impl BraidDaemon {
                 let d = self.clone();
                 let spec = task.spec.clone();
                 tokio::spawn(async move {
+                    let sent_lease = lease.lease_id.clone();
                     let msg = WireMessage::TaskDispatch {
                         spec: spec.clone(),
                         lease,
                         memory_context: mem_ctx,
                     };
                     match d.mesh.send_to_peer(chosen, &msg).await {
-                        Ok(Some(WireMessage::TaskAck {
-                            accepted: false,
-                            reason,
-                            ..
-                        })) => {
-                            let _ = d.state.fail_task(
-                                &spec.task_id,
-                                reason.unwrap_or_else(|| "remote peer rejected task".into()),
-                                false,
-                            );
+                        Ok(Some(WireMessage::TaskAck { task_id, lease_id, accepted, reason }))
+                            if task_id == spec.task_id && lease_id == sent_lease => {
+                            if accepted {
+                                let _ = d.state.mark_task_running_for_lease(&task_id, &sent_lease);
+                            } else {
+                                let _ = d.state.fail_task_for_lease(
+                                    &task_id,
+                                    reason.unwrap_or_else(|| "remote peer rejected task".into()),
+                                    false, chosen, Some(&sent_lease),
+                                );
+                            }
                         }
-                        Ok(_) => {
-                            let _ = d.state.mark_task_running(&spec.task_id);
+                        Ok(None) => {
+                            // A relay accepts the envelope without returning a synchronous ACK.
+                            let _ = d.state.mark_task_running_for_lease(&spec.task_id, &sent_lease);
+                        }
+                        Ok(Some(_)) => {
+                            warn!(task = %spec.task_id, "ignoring unrelated dispatch reply");
                         }
                         Err(e) => {
                             let needs_attn = spec.semantics == ExecutionSemantics::SideEffect;
                             let _ = d
                                 .state
-                                .fail_task(&spec.task_id, format!("dispatch error: {e}"), needs_attn);
+                                .fail_task_for_lease(
+                                    &spec.task_id, format!("dispatch error: {e}"), needs_attn,
+                                    chosen, Some(&sent_lease),
+                                );
                         }
                     }
                 });
@@ -936,7 +1001,23 @@ impl BraidDaemon {
 
     // ---- Public High-Level Operations ----
 
-    pub async fn submit_task(&self, mut spec: TaskSpec) -> Result<(TaskRecord, ScheduleDecision)> {
+    async fn validate_target(&self, spec: &TaskSpec) -> Result<()> {
+        if let Some(target) = spec.constraints.target_node {
+            if target != self.node_id() && !self.telemetries.read().await.get(&target)
+                .is_some_and(|t| (Utc::now() - t.timestamp).num_seconds() < 30)
+            {
+                bail!("target_node is unknown or offline");
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn submit_task(&self, spec: TaskSpec) -> Result<(TaskRecord, ScheduleDecision)> {
+        self.validate_target(&spec).await?;
+        self.enqueue_with_policy(spec).await
+    }
+
+    async fn enqueue_with_policy(&self, mut spec: TaskSpec) -> Result<(TaskRecord, ScheduleDecision)> {
         let verdict = evaluate_policy(&self.policy, &spec);
         match verdict {
             PolicyVerdict::Deny(reason) => bail!("blocked by local node policy: {reason}"),
@@ -989,6 +1070,9 @@ impl BraidDaemon {
 
     pub async fn submit_dag(&self, dag: DagSpec) -> Result<DagRunRecord> {
         validate_dag(&dag).map_err(|e| anyhow::anyhow!(e))?;
+        for node in &dag.nodes {
+            self.validate_target(&node.task).await?;
+        }
         let now = Utc::now();
         let run = DagRunRecord {
             dag_id: dag.dag_id.clone(),
@@ -1046,20 +1130,10 @@ impl BraidDaemon {
         decision: HitlDecision,
         comment: Option<String>,
     ) -> Result<HitlApprovalRecord> {
-        // Clear require_hitl on linked task once approved so worker executes it
-        if decision == HitlDecision::Approved {
-            if let Some(apr) = self.state.get_approval(approval_id)? {
-                if let Some(tid) = apr.task_id {
-                    if let Some(mut task) = self.state.get_task(&tid)? {
-                        task.spec.require_hitl = false;
-                        self.state.save_task(&task)?;
-                    }
-                }
-            }
-        }
+        // StateStore commits the decision and the linked task transition together.
         let updated =
             self.state
-                .decide_approval(approval_id, decision, self.node_id(), comment.clone())?;
+                .decide_approval_on_node(approval_id, decision, self.node_id(), comment.clone(), self.node_id())?;
         self.emit_event("approval_decided", serde_json::to_value(&updated).unwrap_or_default());
         let msg = WireMessage::HitlApprovalReply {
             approval_id: approval_id.to_string(),

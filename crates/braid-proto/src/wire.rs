@@ -46,10 +46,15 @@ pub enum WireMessage {
     },
     TaskComplete {
         result: TaskResult,
+        // Older peers omit this. Only the first assignment may accept an untagged reply.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_id: Option<String>,
     },
     TaskFailed {
         task_id: String,
         node_id: NodeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_id: Option<String>,
         error: String,
         needs_attention: bool,
     },

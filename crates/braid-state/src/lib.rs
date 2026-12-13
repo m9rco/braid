@@ -7,7 +7,7 @@ use braid_proto::{
     NodeId, PeerRecord, TaskRecord, TaskResult, TaskSpec, TaskStatus,
 };
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -51,6 +51,7 @@ impl StateStore {
             conn: Arc::new(Mutex::new(conn)),
         };
         store.init_schema()?;
+        store.repair_late_acks()?;
         Ok(store)
     }
 
@@ -189,11 +190,37 @@ impl StateStore {
 
     // ---- Tasks & Fenced Execution Leases ----
 
+    // Acquire the SQLite writer reservation *before* reading. The mutex by itself
+    // only serializes users of this connection, not a second StateStore.
+    fn write_transaction<T>(
+        &self,
+        action: impl FnOnce(&Connection) -> Result<T, StateError>,
+    ) -> Result<T, StateError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = action(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn change_task(
+        &self,
+        task_id: &str,
+        change: impl FnOnce(&mut TaskRecord) -> Result<bool, StateError>,
+    ) -> Result<TaskRecord, StateError> {
+        self.write_transaction(|conn| {
+            let mut task = Self::read_task(conn, task_id)?
+                .ok_or_else(|| StateError::NotFound(task_id.into()))?;
+            if change(&mut task)? {
+                task.updated_at = Utc::now();
+                Self::write_task(conn, &task)?;
+            }
+            Ok(task)
+        })
+    }
+
     /// Idempotently queues a task. If `task_id` already exists, returns the existing record.
     pub fn enqueue_task(&self, spec: TaskSpec) -> Result<TaskRecord, StateError> {
-        if let Some(existing) = self.get_task(&spec.task_id)? {
-            return Ok(existing);
-        }
         let now = Utc::now();
         let initial_status = if spec.require_hitl {
             TaskStatus::WaitingApproval
@@ -211,12 +238,47 @@ impl StateStore {
             created_at: now,
             updated_at: now,
         };
-        self.save_task(&record)?;
-        Ok(record)
+        self.write_transaction(|conn| {
+            if let Some(existing) = Self::read_task(conn, &record.spec.task_id)? {
+                return Ok(existing);
+            }
+            Self::write_task(conn, &record)?;
+            Ok(record)
+        })
     }
 
     pub fn save_task(&self, record: &TaskRecord) -> Result<(), StateError> {
-        let conn = self.conn.lock().unwrap();
+        self.write_transaction(|conn| {
+            let id = &record.spec.task_id;
+            if record.status == TaskStatus::Completed
+                && !record.result.as_ref().is_some_and(|r| {
+                    r.task_id == *id
+                        && r.exit_code == 0
+                        && Self::check_assignment(record, Some(r.executed_by), None).is_ok()
+                })
+            {
+                return Err(StateError::InvalidTransition(format!(
+                    "missing exit evidence for {id}"
+                )));
+            }
+            if Self::read_task(conn, id)?.is_some_and(|old| {
+                old.status.is_terminal()
+                    || old.result.is_some()
+                    || old.updated_at > record.updated_at
+                    || matches!(
+                        old.status,
+                        TaskStatus::WaitingApproval | TaskStatus::NeedsAttention
+                    )
+            }) {
+                return Err(StateError::InvalidTransition(format!(
+                    "stale write for task {id}"
+                )));
+            }
+            Self::write_task(conn, record)
+        })
+    }
+
+    fn write_task(conn: &Connection, record: &TaskRecord) -> Result<(), StateError> {
         let json = serde_json::to_string(record)?;
         let status = serde_json::to_string(&record.status)?;
         let lease_epoch = record.lease.as_ref().map(|l| l.epoch as i64).unwrap_or(0);
@@ -244,7 +306,10 @@ impl StateStore {
     }
 
     pub fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, StateError> {
-        let conn = self.conn.lock().unwrap();
+        Self::read_task(&self.conn.lock().unwrap(), task_id)
+    }
+
+    fn read_task(conn: &Connection, task_id: &str) -> Result<Option<TaskRecord>, StateError> {
         let raw: Option<String> = conn
             .query_row(
                 "SELECT json FROM tasks WHERE task_id = ?1",
@@ -253,15 +318,20 @@ impl StateStore {
             )
             .optional()?;
         match raw {
-            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            Some(s) => {
+                let task: TaskRecord = serde_json::from_str(&s)?;
+                if task.spec.task_id != task_id {
+                    return Err(StateError::InvalidTransition("inconsistent task id".into()));
+                }
+                Ok(Some(task))
+            }
             None => Ok(None),
         }
     }
 
     pub fn list_tasks(&self, limit: usize) -> Result<Vec<TaskRecord>, StateError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt =
-            conn.prepare("SELECT json FROM tasks ORDER BY created_at DESC LIMIT ?1")?;
+        let mut stmt = conn.prepare("SELECT json FROM tasks ORDER BY created_at DESC LIMIT ?1")?;
         let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -278,60 +348,198 @@ impl StateStore {
         issuer: NodeId,
         ttl_secs: i64,
     ) -> Result<(TaskRecord, ExecutionLease), StateError> {
-        let epoch = {
-            let conn = self.conn.lock().unwrap();
-            conn.execute("UPDATE lease_epoch_seq SET epoch = epoch + 1 WHERE id = 1", [])?;
-            let e: i64 =
+        self.write_transaction(|conn| {
+            let mut rec = Self::read_task(conn, task_id)?
+                .ok_or_else(|| StateError::NotFound(task_id.into()))?;
+            if rec.status != TaskStatus::Queued
+                || rec.spec.require_hitl
+                || rec.result.is_some()
+                || rec
+                    .spec
+                    .constraints
+                    .target_node
+                    .is_some_and(|n| n != worker)
+            {
+                return Err(StateError::InvalidTransition(format!(
+                    "cannot dispatch task {task_id}"
+                )));
+            }
+            conn.execute(
+                "UPDATE lease_epoch_seq SET epoch = epoch + 1 WHERE id = 1",
+                [],
+            )?;
+            let epoch: u64 =
                 conn.query_row("SELECT epoch FROM lease_epoch_seq WHERE id = 1", [], |r| {
                     r.get(0)
                 })?;
-            e as u64
-        };
-
-        let mut rec = self
-            .get_task(task_id)?
-            .ok_or_else(|| StateError::NotFound(task_id.to_string()))?;
-        let now = Utc::now();
-        let lease = ExecutionLease {
-            lease_id: format!("lse_{}", Uuid::new_v4().simple()),
-            epoch,
-            task_id: task_id.to_string(),
-            owner_node: worker,
-            issued_by: issuer,
-            issued_at: now,
-            expires_at: now + Duration::seconds(ttl_secs),
-        };
-        rec.status = TaskStatus::Dispatched;
-        rec.assigned_node = Some(worker);
-        rec.lease = Some(lease.clone());
-        rec.updated_at = now;
-        self.save_task(&rec)?;
-        Ok((rec, lease))
+            let now = Utc::now();
+            let lease = ExecutionLease {
+                lease_id: format!("lse_{}", Uuid::new_v4().simple()),
+                epoch,
+                task_id: task_id.to_string(),
+                owner_node: worker,
+                issued_by: issuer,
+                issued_at: now,
+                expires_at: now + Duration::seconds(ttl_secs),
+            };
+            rec.status = TaskStatus::Dispatched;
+            rec.assigned_node = Some(worker);
+            rec.lease = Some(lease.clone());
+            rec.updated_at = now;
+            Self::write_task(conn, &rec)?;
+            Ok((rec, lease))
+        })
     }
 
     pub fn mark_task_running(&self, task_id: &str) -> Result<TaskRecord, StateError> {
-        let mut rec = self
-            .get_task(task_id)?
-            .ok_or_else(|| StateError::NotFound(task_id.to_string()))?;
-        rec.status = TaskStatus::Running;
-        rec.updated_at = Utc::now();
-        self.save_task(&rec)?;
-        Ok(rec)
+        self.ack_dispatch(task_id, None)
     }
 
-    pub fn complete_task(&self, result: TaskResult) -> Result<TaskRecord, StateError> {
-        let mut rec = self
-            .get_task(&result.task_id)?
-            .ok_or_else(|| StateError::NotFound(result.task_id.clone()))?;
-        rec.status = if result.exit_code == 0 {
+    pub fn mark_task_running_for_lease(
+        &self,
+        task_id: &str,
+        lease_id: &str,
+    ) -> Result<TaskRecord, StateError> {
+        self.ack_dispatch(task_id, Some(lease_id))
+    }
+
+    fn ack_dispatch(
+        &self,
+        task_id: &str,
+        lease_id: Option<&str>,
+    ) -> Result<TaskRecord, StateError> {
+        self.change_task(task_id, |rec| {
+            // A fast worker can return a result before the dispatch ACK arrives.
+            if !rec.status.is_active() || rec.result.is_some() || rec.spec.require_hitl {
+                return Ok(false);
+            }
+            Self::check_assignment(rec, rec.assigned_node, lease_id)?;
+            if rec.status == TaskStatus::Running {
+                return Ok(false);
+            }
+            rec.status = TaskStatus::Running;
+            Ok(true)
+        })
+    }
+
+    fn require_active(rec: &TaskRecord) -> Result<(), StateError> {
+        if !rec.status.is_active() || rec.result.is_some() || rec.spec.require_hitl {
+            return Err(StateError::InvalidTransition(format!(
+                "task {} is not awaiting a result",
+                rec.spec.task_id
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_assignment(
+        rec: &TaskRecord,
+        worker: Option<NodeId>,
+        lease_id: Option<&str>,
+    ) -> Result<(), StateError> {
+        if let (Some(lease), Some(worker)) = (&rec.lease, worker) {
+            // Legacy peers did not echo their lease. After reassignment their
+            // replies cannot be distinguished from a previous attempt.
+            let current = match lease_id {
+                Some(id) => lease.lease_id == id,
+                None => rec.retries == 0,
+            };
+            if current
+                && rec.assigned_node == Some(worker)
+                && rec.spec.constraints.target_node.is_none_or(|n| n == worker)
+                && lease.task_id == rec.spec.task_id
+                && lease.owner_node == worker
+                && !lease.lease_id.is_empty()
+                && lease.epoch > 0
+            {
+                return Ok(());
+            }
+        }
+        Err(StateError::InvalidTransition(format!(
+            "assignment mismatch for task {}",
+            rec.spec.task_id
+        )))
+    }
+
+    fn exit_status(result: &TaskResult) -> TaskStatus {
+        if result.exit_code == 0 {
             TaskStatus::Completed
         } else {
             TaskStatus::Failed
-        };
-        rec.result = Some(result);
-        rec.updated_at = Utc::now();
-        self.save_task(&rec)?;
-        Ok(rec)
+        }
+    }
+
+    // Old coordinators could save an exit result and then overwrite just its
+    // status with Running. Recover only unambiguous, first-attempt receipts
+    // from known, non-revoked workers. Never synthesize an exit or rerun a task.
+    fn repair_late_acks(&self) -> Result<(), StateError> {
+        self.write_transaction(|conn| {
+            let running = serde_json::to_string(&TaskStatus::Running)?;
+            let approved = serde_json::to_string(&HitlDecision::Approved)?;
+            let mut stmt = conn.prepare(
+                "SELECT t.task_id, t.assigned_node, t.lease_epoch, t.json
+                 FROM tasks t JOIN peers p ON p.node_id = t.assigned_node
+                 WHERE t.status = ?1 AND p.revoked = 0 AND t.lease_epoch > 0
+                 AND NOT EXISTS (SELECT 1 FROM hitl_approvals a
+                                 WHERE a.task_id = t.task_id AND a.decision <> ?2)",
+            )?;
+            let mut rows = stmt.query(params![running, approved])?;
+            let mut repairs = Vec::new();
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let worker: String = row.get(1)?;
+                let epoch: u64 = row.get(2)?;
+                let json: String = row.get(3)?;
+                let Ok(task) = serde_json::from_str::<TaskRecord>(&json) else {
+                    continue;
+                };
+                let (Some(result), Some(lease)) = (&task.result, &task.lease) else {
+                    continue;
+                };
+                if task.status == TaskStatus::Running
+                    && !task.spec.require_hitl
+                    && task.error.is_none()
+                    && task.spec.task_id == id
+                    && result.task_id == id
+                    && result.executed_by.to_hex() == worker
+                    && Self::check_assignment(&task, Some(result.executed_by), None).is_ok()
+                    && lease.epoch == epoch
+                    && task.created_at <= lease.issued_at
+                    && lease.issued_at <= result.finished_at
+                    && result.finished_at <= lease.expires_at
+                {
+                    repairs.push((id, Self::exit_status(result)));
+                }
+            }
+            // Patch only status, preserving the original receipt and timestamps.
+            for (id, status) in repairs {
+                conn.execute(
+                    "UPDATE tasks SET status = ?1, json = json_set(json, '$.status', json(?1))
+                     WHERE task_id = ?2 AND status = ?3",
+                    params![serde_json::to_string(&status)?, id, running],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn complete_task(&self, result: TaskResult) -> Result<TaskRecord, StateError> {
+        self.complete_task_for_lease(result, None)
+    }
+
+    pub fn complete_task_for_lease(
+        &self,
+        result: TaskResult,
+        lease_id: Option<&str>,
+    ) -> Result<TaskRecord, StateError> {
+        let id = result.task_id.clone();
+        self.change_task(&id, |rec| {
+            Self::require_active(rec)?;
+            Self::check_assignment(rec, Some(result.executed_by), lease_id)?;
+            rec.status = Self::exit_status(&result);
+            rec.result = Some(result);
+            Ok(true)
+        })
     }
 
     pub fn fail_task(
@@ -340,32 +548,55 @@ impl StateStore {
         error: impl Into<String>,
         needs_attention: bool,
     ) -> Result<TaskRecord, StateError> {
-        let mut rec = self
-            .get_task(task_id)?
-            .ok_or_else(|| StateError::NotFound(task_id.to_string()))?;
-        rec.status = if needs_attention {
-            TaskStatus::NeedsAttention
-        } else {
-            TaskStatus::Failed
-        };
-        rec.error = Some(error.into());
-        rec.updated_at = Utc::now();
-        self.save_task(&rec)?;
-        Ok(rec)
+        self.record_failure(task_id, error.into(), needs_attention, None, None)
     }
 
-    pub fn preempt_and_requeue(&self, task_id: &str, reason: &str) -> Result<TaskRecord, StateError> {
-        let mut rec = self
-            .get_task(task_id)?
-            .ok_or_else(|| StateError::NotFound(task_id.to_string()))?;
-        rec.status = TaskStatus::Queued;
-        rec.assigned_node = None;
-        rec.lease = None;
-        rec.retries += 1;
-        rec.error = Some(format!("preempted: {reason}"));
-        rec.updated_at = Utc::now();
-        self.save_task(&rec)?;
-        Ok(rec)
+    pub fn fail_task_for_lease(
+        &self,
+        task_id: &str,
+        error: String,
+        needs_attention: bool,
+        from: NodeId,
+        lease_id: Option<&str>,
+    ) -> Result<TaskRecord, StateError> {
+        self.record_failure(task_id, error, needs_attention, Some(from), lease_id)
+    }
+
+    fn record_failure(
+        &self,
+        task_id: &str,
+        error: String,
+        needs_attention: bool,
+        from: Option<NodeId>,
+        lease_id: Option<&str>,
+    ) -> Result<TaskRecord, StateError> {
+        self.change_task(task_id, |rec| {
+            Self::require_active(rec)?;
+            Self::check_assignment(rec, from.or(rec.assigned_node), lease_id)?;
+            rec.status = if needs_attention {
+                TaskStatus::NeedsAttention
+            } else {
+                TaskStatus::Failed
+            };
+            rec.error = Some(error);
+            Ok(true)
+        })
+    }
+
+    pub fn preempt_and_requeue(
+        &self,
+        task_id: &str,
+        reason: &str,
+    ) -> Result<TaskRecord, StateError> {
+        self.change_task(task_id, |rec| {
+            Self::require_active(rec)?;
+            rec.status = TaskStatus::Queued;
+            rec.assigned_node = None;
+            rec.lease = None;
+            rec.retries += 1;
+            rec.error = Some(format!("preempted: {reason}"));
+            Ok(true)
+        })
     }
 
     pub fn resolve_needs_attention(
@@ -373,19 +604,27 @@ impl StateStore {
         task_id: &str,
         target_status: TaskStatus,
     ) -> Result<TaskRecord, StateError> {
-        let mut rec = self
-            .get_task(task_id)?
-            .ok_or_else(|| StateError::NotFound(task_id.to_string()))?;
-        if rec.status != TaskStatus::NeedsAttention {
-            return Err(StateError::InvalidTransition(format!(
-                "task {task_id} is {:?}, expected NeedsAttention",
-                rec.status
-            )));
-        }
-        rec.status = target_status;
-        rec.updated_at = Utc::now();
-        self.save_task(&rec)?;
-        Ok(rec)
+        self.change_task(task_id, |rec| {
+            if rec.status != TaskStatus::NeedsAttention
+                || rec.result.is_some()
+                || !matches!(
+                    target_status,
+                    TaskStatus::Queued | TaskStatus::Cancelled | TaskStatus::Failed
+                )
+            {
+                return Err(StateError::InvalidTransition(format!(
+                    "cannot resolve task {task_id} from {:?} to {target_status:?}",
+                    rec.status
+                )));
+            }
+            if target_status == TaskStatus::Queued {
+                rec.assigned_node = None;
+                rec.lease = None;
+                rec.retries += 1;
+            }
+            rec.status = target_status;
+            Ok(true)
+        })
     }
 
     // ---- DAG Runs ----
@@ -439,7 +678,16 @@ impl StateStore {
     // ---- HITL Approvals ----
 
     pub fn save_approval(&self, record: &HitlApprovalRecord) -> Result<(), StateError> {
-        let conn = self.conn.lock().unwrap();
+        self.write_transaction(|conn| {
+            // A repeated push cannot replace an existing approval or its decision.
+            if Self::read_approval(conn, &record.approval_id)?.is_none() {
+                Self::write_approval(conn, record)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn write_approval(conn: &Connection, record: &HitlApprovalRecord) -> Result<(), StateError> {
         let json = serde_json::to_string(record)?;
         let decision = serde_json::to_string(&record.decision)?;
         conn.execute(
@@ -458,17 +706,37 @@ impl StateStore {
         Ok(())
     }
 
-    pub fn get_approval(&self, approval_id: &str) -> Result<Option<HitlApprovalRecord>, StateError> {
-        let conn = self.conn.lock().unwrap();
-        let raw: Option<String> = conn
+    pub fn get_approval(
+        &self,
+        approval_id: &str,
+    ) -> Result<Option<HitlApprovalRecord>, StateError> {
+        Self::read_approval(&self.conn.lock().unwrap(), approval_id)
+    }
+
+    fn read_approval(
+        conn: &Connection,
+        approval_id: &str,
+    ) -> Result<Option<HitlApprovalRecord>, StateError> {
+        let raw: Option<(String, Option<String>, String)> = conn
             .query_row(
-                "SELECT json FROM hitl_approvals WHERE approval_id = ?1",
+                "SELECT json, task_id, decision FROM hitl_approvals WHERE approval_id = ?1",
                 params![approval_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
         match raw {
-            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            Some((json, task_id, decision)) => {
+                let rec: HitlApprovalRecord = serde_json::from_str(&json)?;
+                if rec.approval_id != approval_id
+                    || rec.task_id != task_id
+                    || serde_json::to_string(&rec.decision)? != decision
+                {
+                    return Err(StateError::InvalidTransition(
+                        "inconsistent approval".into(),
+                    ));
+                }
+                Ok(Some(rec))
+            }
             None => Ok(None),
         }
     }
@@ -492,30 +760,70 @@ impl StateStore {
         decided_by: NodeId,
         comment: Option<String>,
     ) -> Result<HitlApprovalRecord, StateError> {
-        let mut rec = self
-            .get_approval(approval_id)?
-            .ok_or_else(|| StateError::NotFound(approval_id.to_string()))?;
-        rec.decision = decision;
-        rec.decided_by = Some(decided_by);
-        rec.comment = comment;
-        rec.updated_at = Utc::now();
-        self.save_approval(&rec)?;
+        self.decide_approval_on_node(approval_id, decision, decided_by, comment, decided_by)
+    }
 
-        // Unblock or cancel linked task automatically
-        if let Some(tid) = &rec.task_id {
-            if let Some(mut task) = self.get_task(tid)? {
-                if task.status == TaskStatus::WaitingApproval {
-                    task.status = match decision {
-                        HitlDecision::Approved => TaskStatus::Queued,
-                        HitlDecision::Rejected | HitlDecision::Expired => TaskStatus::Cancelled,
-                        HitlDecision::Pending => TaskStatus::WaitingApproval,
-                    };
-                    task.updated_at = Utc::now();
-                    self.save_task(&task)?;
-                }
+    pub fn decide_approval_on_node(
+        &self,
+        approval_id: &str,
+        decision: HitlDecision,
+        decided_by: NodeId,
+        comment: Option<String>,
+        local_node: NodeId,
+    ) -> Result<HitlApprovalRecord, StateError> {
+        self.write_transaction(|conn| {
+            let mut rec = Self::read_approval(conn, approval_id)?
+                .ok_or_else(|| StateError::NotFound(approval_id.into()))?;
+            if rec.decision == decision {
+                return Ok(rec);
             }
-        }
-        Ok(rec)
+            if rec.decision != HitlDecision::Pending {
+                return Err(StateError::InvalidTransition(format!(
+                    "approval {approval_id} already decided"
+                )));
+            }
+            rec.decision = decision;
+            rec.decided_by = Some(decided_by);
+            rec.comment = comment;
+            rec.updated_at = Utc::now();
+            Self::write_approval(conn, &rec)?;
+
+            // A remote push with a colliding task id can never unlock local work.
+            let Some(tid) = rec
+                .task_id
+                .as_ref()
+                .filter(|_| rec.requested_by == local_node)
+            else {
+                return Ok(rec);
+            };
+            let mut task =
+                Self::read_task(conn, tid)?.ok_or_else(|| StateError::NotFound(tid.clone()))?;
+            let reviewed = rec
+                .diff_preview
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+            if !task.spec.require_hitl
+                || task.status != TaskStatus::WaitingApproval
+                || task.result.is_some()
+                || rec.created_at < task.created_at
+                || reviewed != Some(serde_json::to_value(&task.spec.workload)?)
+            {
+                return Err(StateError::InvalidTransition(
+                    "approval does not match pending task".into(),
+                ));
+            }
+            task.status = match decision {
+                HitlDecision::Approved => {
+                    task.spec.require_hitl = false;
+                    TaskStatus::Queued
+                }
+                HitlDecision::Rejected | HitlDecision::Expired => TaskStatus::Cancelled,
+                HitlDecision::Pending => TaskStatus::WaitingApproval,
+            };
+            task.updated_at = rec.updated_at;
+            Self::write_task(conn, &task)?;
+            Ok(rec)
+        })
     }
 
     // ---- CAS Versioned & Merkle CRDT Shared Memory ----

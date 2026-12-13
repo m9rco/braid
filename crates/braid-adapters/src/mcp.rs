@@ -4,10 +4,62 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+mod probe;
+#[cfg(test)]
+mod tests;
+pub use probe::ProbeRequest;
+
+#[derive(Clone, Copy)]
+pub enum McpAccess {
+    Full,
+    ReadOnly,
+}
+
+impl McpAccess {
+    fn allows(self, name: &str) -> bool {
+        match self {
+            Self::Full => true,
+            Self::ReadOnly => matches!(
+                name,
+                "braid_cluster_status" | "braid_task_status" | "braid_probe_node"
+            ),
+        }
+    }
+}
+
+fn read_only_receipt(task: Value) -> Value {
+    let spec = &task["spec"];
+    let target = &spec["constraints"]["target_node"];
+    let mut result = Value::Null;
+    if task["result"].is_object() {
+        result = json!({
+            "executed_by": task["result"]["executed_by"],
+            "exit_code": task["result"]["exit_code"],
+        });
+        if target == &task["assigned_node"]
+            && target == &result["executed_by"]
+            && probe::is_probe(spec)
+        {
+            result["stdout"] = task["result"]["stdout"].clone();
+            result["stderr"] = task["result"]["stderr"].clone();
+        }
+    }
+    json!({
+        "task_id": spec["task_id"],
+        "status": task["status"],
+        "target_node": target,
+        "assigned_node": task["assigned_node"],
+        "result": result,
+    })
+}
+
 /// Backend trait implemented by both `braidd` (direct in-process) and `braid mcp` (HTTP client to `braidd`).
 #[async_trait]
 pub trait McpBackend: Send + Sync {
     async fn cluster_status(&self) -> Result<Value>;
+    async fn probe_node(&self, _request: ProbeRequest) -> Result<Value> {
+        anyhow::bail!("node probes are not supported by this backend")
+    }
     async fn dispatch_task(&self, args: Value) -> Result<Value>;
     async fn submit_dag(&self, args: Value) -> Result<Value>;
     async fn task_status(&self, task_id: &str) -> Result<Value>;
@@ -43,7 +95,23 @@ pub fn mcp_tool_definitions() -> Value {
             {
                 "name": "braid_cluster_status",
                 "description": "Inspect all online nodes across Home/Office/Cloud/Mobile zones with CPU, RAM, GPU VRAM, user idle time, warm local LLMs, and link quality.",
+                "annotations": { "readOnlyHint": true },
                 "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "braid_probe_node",
+                "description": "Run one fixed read-only diagnostic on an exact online macOS, Linux or Windows node. Returns task_id, status and actual output. If pending, query braid_task_status instead of resubmitting.",
+                "annotations": { "readOnlyHint": true },
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "target_node": { "type": "string", "minLength": 1, "description": "Full node ID or unique exact display name." },
+                        "probe": { "type": "string", "enum": ["hostname", "system_info", "rust_version", "gpu"], "default": "hostname" },
+                        "check_code": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,32}$", "description": "Optional non-secret marker printed by the target with its hostname." }
+                    },
+                    "required": ["target_node"]
+                }
             },
             {
                 "name": "braid_dispatch_task",
@@ -60,7 +128,8 @@ pub fn mcp_tool_definitions() -> Value {
                         "prompt": { "type": "string" },
                         "workdir": { "type": "string" },
                         "required_platform": { "type": "string", "enum": ["macos", "windows", "linux", "android", "ios"] },
-                        "preferred_zone": { "type": "string" },
+                        "target_node": { "type": "string", "minLength": 1, "description": "Pin to a full node ID or unique exact display name. No fallback." },
+                        "preferred_zone": { "type": "string", "description": "Soft preference only. Use target_node for an exact device." },
                         "require_hitl": { "type": "boolean" }
                     },
                     "required": ["title", "kind"]
@@ -82,6 +151,7 @@ pub fn mcp_tool_definitions() -> Value {
             {
                 "name": "braid_task_status",
                 "description": "Retrieve execution status, assigned node, stdout/stderr, and artifacts for a task ID.",
+                "annotations": { "readOnlyHint": true },
                 "inputSchema": {
                     "type": "object",
                     "properties": { "task_id": { "type": "string" } },
@@ -142,6 +212,14 @@ pub fn mcp_tool_definitions() -> Value {
 }
 
 pub async fn handle_mcp_jsonrpc(backend: &dyn McpBackend, line: &str) -> Option<String> {
+    handle_with_access(backend, line, McpAccess::Full).await
+}
+
+async fn handle_with_access(
+    backend: &dyn McpBackend,
+    line: &str,
+    access: McpAccess,
+) -> Option<String> {
     let req: JsonRpcRequest = match serde_json::from_str(line) {
         Ok(r) => r,
         Err(e) => {
@@ -167,7 +245,13 @@ pub async fn handle_mcp_jsonrpc(backend: &dyn McpBackend, line: &str) -> Option<
                 "version": env!("CARGO_PKG_VERSION")
             }
         })),
-        "tools/list" => Ok(mcp_tool_definitions()),
+        "tools/list" => {
+            let mut definitions = mcp_tool_definitions();
+            if let Some(tools) = definitions["tools"].as_array_mut() {
+                tools.retain(|tool| access.allows(tool["name"].as_str().unwrap_or_default()));
+            }
+            Ok(definitions)
+        }
         "tools/call" => {
             let name = req
                 .params
@@ -177,12 +261,26 @@ pub async fn handle_mcp_jsonrpc(backend: &dyn McpBackend, line: &str) -> Option<
             let args = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
             let call_res = match name {
+                _ if !access.allows(name) => Err(anyhow::anyhow!("tool disabled in read-only mode")),
                 "braid_cluster_status" => backend.cluster_status().await,
+                "braid_probe_node" => match ProbeRequest::parse(args) {
+                    Ok(request) => backend.probe_node(request).await,
+                    Err(err) => Err(err),
+                },
                 "braid_dispatch_task" => backend.dispatch_task(args).await,
                 "braid_submit_dag" => backend.submit_dag(args).await,
                 "braid_task_status" => {
                     let tid = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
-                    backend.task_status(tid).await
+                    match access {
+                        McpAccess::Full => backend.task_status(tid).await,
+                        McpAccess::ReadOnly if args.as_object().is_some_and(|a| a.len() == 1)
+                            && !tid.is_empty()
+                            && tid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) =>
+                        {
+                            backend.task_status(tid).await.map(read_only_receipt)
+                        }
+                        McpAccess::ReadOnly => Err(anyhow::anyhow!("expected only a valid task_id")),
+                    }
                 }
                 "braid_memory_get" => {
                     let ns = args
@@ -249,6 +347,10 @@ pub async fn handle_mcp_jsonrpc(backend: &dyn McpBackend, line: &str) -> Option<
 
 /// Runs an MCP JSON-RPC 2.0 server over stdin/stdout (for Antigravity, Claude Code, Cursor, Codex).
 pub async fn run_mcp_stdio(backend: &dyn McpBackend) -> Result<()> {
+    run_mcp_stdio_with_access(backend, McpAccess::Full).await
+}
+
+pub async fn run_mcp_stdio_with_access(backend: &dyn McpBackend, access: McpAccess) -> Result<()> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
@@ -258,7 +360,7 @@ pub async fn run_mcp_stdio(backend: &dyn McpBackend) -> Result<()> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(reply) = handle_mcp_jsonrpc(backend, trimmed).await {
+        if let Some(reply) = handle_with_access(backend, trimmed, access).await {
             stdout.write_all(reply.as_bytes()).await?;
             stdout.write_all(b"\n").await?;
             stdout.flush().await?;

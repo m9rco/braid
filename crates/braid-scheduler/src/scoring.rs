@@ -439,6 +439,28 @@ mod tests {
     }
 
     #[test]
+    fn explicit_target_cannot_fall_back_to_an_idle_node_in_the_preferred_zone() {
+        let local = mock_node(1, "local", DevicePlatform::MacOS, "home", 900, 16000, None);
+        let mut remote = mock_node(2, "remote", DevicePlatform::MacOS, "office", 5, 16000, None);
+        let mut task = TaskSpec::new(
+            "read host name",
+            WorkloadSpec::ComputeJob {
+                command: "hostname".into(), args: vec![], workdir: None,
+                git_bundle: None, base_commit: None, env: Default::default(),
+            },
+        );
+        task.constraints.target_node = Some(remote.node_id);
+        task.constraints.preferred_zone = Some("home".into());
+        let select = |nodes: &[NodeTelemetry]| {
+            Scheduler::select_node(&task, nodes, &HashMap::new(), local.node_id, &NodePolicy::default()).selected
+        };
+        assert_eq!(select(&[local.clone(), remote.clone()]), Some(remote.node_id));
+        assert_eq!(select(std::slice::from_ref(&local)), None);
+        remote.active_tasks = remote.max_slots;
+        assert_eq!(select(&[local.clone(), remote]), None);
+    }
+
+    #[test]
     fn enforces_trust_tier_isolation_for_owner_tasks() {
         let mut cloud_gpu = mock_node(9, "rented-gpu", DevicePlatform::Linux, "cloud", 9999, 80000, None);
         cloud_gpu.trust_tier = TrustTier::ComputeOnly;

@@ -1,4 +1,6 @@
 mod tui;
+#[cfg(test)]
+mod mcp_tests;
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -6,8 +8,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use braid_adapters::mcp::{McpBackend, run_mcp_stdio};
+use braid_adapters::mcp::{McpAccess, McpBackend, ProbeRequest, run_mcp_stdio_with_access};
 use braid_crypto::{NodeIdentity, PairingTicket, issue_capability_grant};
+use braid_daemon::http_api::resolve_target_node;
 use braid_daemon::{BraidDaemon, ClusterStatusSnapshot, build_http_router};
 use braid_proto::{
     BraidConfig, DagSpec, DevicePlatform, ExecutionSemantics, HitlDecision, NodeId, NodePolicy,
@@ -82,8 +85,12 @@ enum Commands {
         title: Option<String>,
         #[arg(long)]
         os: Option<PlatformArg>,
+        /// Soft zone preference
         #[arg(long)]
         zone: Option<String>,
+        /// Pin to an online node by full node ID or unique exact display name
+        #[arg(long)]
+        target_node: Option<String>,
         #[arg(long, default_value = "p1")]
         prio: PrioArg,
         #[arg(long)]
@@ -102,8 +109,12 @@ enum Commands {
         prompt: String,
         #[arg(long)]
         os: Option<PlatformArg>,
+        /// Soft zone preference
         #[arg(long)]
         zone: Option<String>,
+        /// Pin to an online node by full node ID or unique exact display name
+        #[arg(long)]
+        target_node: Option<String>,
         #[arg(long, default_value = "p1")]
         prio: PrioArg,
         #[arg(long)]
@@ -142,7 +153,11 @@ enum Commands {
         reason: String,
     },
     /// Run MCP JSON-RPC 2.0 server over stdio (connects Antigravity / Claude Code / Cursor / Codex)
-    Mcp,
+    Mcp {
+        /// Allow only cluster status, task status and fixed read-only node probes
+        #[arg(long)]
+        read_only: bool,
+    },
     /// Generate shell completions (bash, zsh, fish, powershell)
     Completions { shell: Shell },
 }
@@ -303,6 +318,60 @@ struct HttpMcpBackend {
     http: reqwest::Client,
 }
 
+async fn pin_target(
+    http: &reqwest::Client,
+    api: &str,
+    spec: &mut TaskSpec,
+    target: Option<&str>,
+) -> Result<()> {
+    let Some(target) = target else { return Ok(()) };
+    let snapshot: ClusterStatusSnapshot = http
+        .get(format!("{api}/api/v1/status"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let node = &resolve_target_node(&snapshot.nodes, target)?.telemetry;
+    if spec.constraints.required_platform.is_some_and(|os| os != node.platform) {
+        bail!("target_node does not match --os");
+    }
+    spec.constraints.target_node = Some(node.node_id);
+    Ok(())
+}
+
+impl HttpMcpBackend {
+    async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
+        let mut response: Value = self.http
+            .post(format!("{}/mcp", self.api_base))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params,
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if let Some(message) = response["error"]["message"].as_str() {
+            bail!("{message}");
+        }
+        Ok(response.get_mut("result").context("missing daemon MCP result")?.take())
+    }
+
+    async fn call_tool(&self, name: &str, args: Value) -> Result<Value> {
+        let result = self.rpc("tools/call", json!({ "name": name, "arguments": args })).await?;
+        // The stdio server adds the MCP content envelope once, after this call.
+        let text = result["content"][0]["text"].as_str().context("missing daemon MCP text")?;
+        if result["isError"] == true {
+            bail!("{}", text.strip_prefix("error: ").unwrap_or(text));
+        }
+        serde_json::from_str(text).context("invalid daemon MCP JSON content")
+    }
+}
+
 #[async_trait]
 impl McpBackend for HttpMcpBackend {
     async fn cluster_status(&self) -> Result<Value> {
@@ -311,25 +380,30 @@ impl McpBackend for HttpMcpBackend {
             .get(format!("{}/api/v1/status", self.api_base))
             .send()
             .await?
+            .error_for_status()?
             .json()
             .await?)
     }
 
+    async fn probe_node(&self, request: ProbeRequest) -> Result<Value> {
+        self.call_tool("braid_probe_node", serde_json::to_value(request)?).await
+    }
+
     async fn dispatch_task(&self, args: Value) -> Result<Value> {
-        let resp: Value = self
-            .http
-            .post(format!("{}/mcp", self.api_base))
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": { "name": "braid_dispatch_task", "arguments": args }
-            }))
-            .send()
-            .await?
-            .json()
-            .await?;
-        Ok(resp.get("result").cloned().unwrap_or(resp))
+        // Older daemons silently ignore unknown dispatch properties.
+        if args.get("target_node").is_some() {
+            let list = self.rpc("tools/list", json!({})).await?;
+            let supported = list["tools"].as_array().is_some_and(|tools| {
+                tools.iter().any(|tool| {
+                    tool["name"] == "braid_dispatch_task"
+                        && tool["inputSchema"]["properties"]["target_node"]["type"] == "string"
+                })
+            });
+            if !supported {
+                bail!("daemon does not support target_node, task was not submitted");
+            }
+        }
+        self.call_tool("braid_dispatch_task", args).await
     }
 
     async fn submit_dag(&self, args: Value) -> Result<Value> {
@@ -344,13 +418,8 @@ impl McpBackend for HttpMcpBackend {
     }
 
     async fn task_status(&self, task_id: &str) -> Result<Value> {
-        Ok(self
-            .http
-            .get(format!("{}/api/v1/tasks/{task_id}", self.api_base))
-            .send()
-            .await?
-            .json()
-            .await?)
+        // Keep arbitrary task IDs out of URL paths in read-only mode.
+        self.call_tool("braid_task_status", json!({ "task_id": task_id })).await
     }
 
     async fn memory_get(&self, namespace: &str, key: &str) -> Result<Value> {
@@ -597,6 +666,7 @@ async fn main() -> Result<()> {
             title,
             os,
             zone,
+            target_node,
             prio,
             workdir,
             hitl,
@@ -618,6 +688,7 @@ async fn main() -> Result<()> {
             spec.priority = prio.into();
             spec.constraints.required_platform = os.map(Into::into);
             spec.constraints.preferred_zone = zone;
+            pin_target(&http, &api, &mut spec, target_node.as_deref()).await?;
             spec.require_hitl = hitl;
             spec.semantics = if hitl {
                 ExecutionSemantics::SideEffect
@@ -645,6 +716,7 @@ async fn main() -> Result<()> {
             prompt,
             os,
             zone,
+            target_node,
             prio,
             workdir,
             wait,
@@ -664,6 +736,7 @@ async fn main() -> Result<()> {
             spec.priority = prio.into();
             spec.constraints.required_platform = os.map(Into::into);
             spec.constraints.preferred_zone = zone;
+            pin_target(&http, &api, &mut spec, target_node.as_deref()).await?;
 
             let resp = http.post(format!("{api}/api/v1/tasks")).json(&spec).send().await?;
             if !resp.status().is_success() {
@@ -808,12 +881,13 @@ async fn main() -> Result<()> {
             println!("{}", resp.text().await?);
         }
 
-        Commands::Mcp => {
+        Commands::Mcp { read_only } => {
             let backend = HttpMcpBackend {
                 api_base: api,
                 http,
             };
-            run_mcp_stdio(&backend).await?;
+            let access = if read_only { McpAccess::ReadOnly } else { McpAccess::Full };
+            run_mcp_stdio_with_access(&backend, access).await?;
         }
 
         Commands::Completions { shell } => {

@@ -1,5 +1,7 @@
 use std::str::FromStr;
+use std::time::Duration;
 
+use anyhow::{Context, bail};
 use async_trait::async_trait;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
@@ -7,7 +9,7 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use braid_adapters::mcp::{McpBackend, handle_mcp_jsonrpc};
+use braid_adapters::mcp::{McpBackend, ProbeRequest, handle_mcp_jsonrpc};
 use braid_proto::{
     DagSpec, DevicePlatform, ExecutionSemantics, HitlDecision, NodeId, PolitenessMode, TaskPriority,
     TaskSpec, TaskStatus, WorkloadSpec,
@@ -16,7 +18,10 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::runtime::BraidDaemon;
+use crate::runtime::{BraidDaemon, NodeStatusEntry};
+
+#[cfg(test)]
+mod tests;
 
 const PWA_HTML: &str = include_str!("pwa.html");
 
@@ -439,10 +444,63 @@ async fn route_openai_proxy(
 
 // ---- MCP over HTTP ----
 
+/// Resolve against the same snapshot for CLI and MCP. A full ID never falls back
+/// to a display name. Count offline duplicates before selecting by name.
+pub fn resolve_target_node<'a>(
+    nodes: &'a [NodeStatusEntry],
+    target: &str,
+) -> anyhow::Result<&'a NodeStatusEntry> {
+    if target.trim().is_empty() {
+        bail!("target_node must be nonempty");
+    }
+    let id = NodeId::from_str(target).ok();
+    let mut matches = nodes.iter().filter(|entry| match id {
+        Some(id) => entry.telemetry.node_id == id,
+        None => entry.telemetry.display_name == target,
+    });
+    let entry = matches.next().context("unknown target_node, use a full node ID or exact display name")?;
+    if matches.next().is_some() {
+        bail!("ambiguous target_node, use a full node ID");
+    }
+    if !entry.online {
+        bail!("target_node is offline");
+    }
+    Ok(entry)
+}
+
 #[async_trait]
 impl McpBackend for BraidDaemon {
     async fn cluster_status(&self) -> anyhow::Result<Value> {
         Ok(serde_json::to_value(self.cluster_status_snapshot().await)?)
+    }
+
+    async fn probe_node(&self, request: ProbeRequest) -> anyhow::Result<Value> {
+        let snapshot = self.cluster_status_snapshot().await;
+        let node = &resolve_target_node(&snapshot.nodes, request.target_node())?.telemetry;
+        let spec = request.into_task(node.node_id, node.platform)?;
+        let (mut record, _) = self.submit_task(spec).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !record.status.is_terminal()
+            && !matches!(record.status, TaskStatus::WaitingApproval | TaskStatus::NeedsAttention)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            record = self.state.get_task(&record.spec.task_id)?
+                .context("probe task missing after submission")?;
+        }
+        let result = record.result.as_ref();
+        Ok(json!({
+            "task_id": record.spec.task_id,
+            "target_node": node.node_id,
+            "assigned_node": record.assigned_node,
+            "status": record.status,
+            "pending": !record.status.is_terminal(),
+            "executed_by": result.map(|r| r.executed_by),
+            "exit_code": result.map(|r| r.exit_code),
+            "stdout": result.map(|r| &r.stdout),
+            "stderr": result.map(|r| &r.stderr),
+            "error": record.error,
+        }))
     }
 
     async fn dispatch_task(&self, args: Value) -> anyhow::Result<Value> {
@@ -540,6 +598,15 @@ impl McpBackend for BraidDaemon {
             .get("preferred_zone")
             .and_then(|v| v.as_str())
             .map(String::from);
+        if let Some(target) = args.get("target_node") {
+            let target = target.as_str().context("target_node must be a string")?;
+            let snapshot = self.cluster_status_snapshot().await;
+            let node = &resolve_target_node(&snapshot.nodes, target)?.telemetry;
+            if spec.constraints.required_platform.is_some_and(|os| os != node.platform) {
+                bail!("target_node does not match required_platform");
+            }
+            spec.constraints.target_node = Some(node.node_id);
+        }
         spec.require_hitl = args
             .get("require_hitl")
             .and_then(|v| v.as_bool())
@@ -551,7 +618,13 @@ impl McpBackend for BraidDaemon {
         };
 
         let (rec, decision) = self.submit_task(spec).await?;
-        Ok(json!({ "task": rec, "schedule": decision }))
+        Ok(json!({
+            "task_id": rec.spec.task_id,
+            "target_node": rec.spec.constraints.target_node,
+            "status": rec.status,
+            "task": rec,
+            "schedule": decision,
+        }))
     }
 
     async fn submit_dag(&self, args: Value) -> anyhow::Result<Value> {

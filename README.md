@@ -141,13 +141,23 @@ braid up --strict-allowlist --relay wss://relay.example.com/ws  # 需配置 TLS 
 }
 ```
 
-现在你可以直接在 IDE 里对 Agent 说：*「查看 `braid_cluster_status`，把 Windows 构建派给家里独显机，把代码审查派给闲置的家里 Mac，完成后把汇总发审批卡片到我手机。」*
+只需要设备诊断的客户端（例如 WorkBuddy）可将参数改成 `["mcp", "--read-only"]`。此模式只提供 `braid_cluster_status`、`braid_probe_node` 和 `braid_task_status`，在服务端拒绝其他工具。它只限制该 stdio 连接，不能替代操作系统权限或保护单独的 HTTP 接口。
+
+指定一台机器时，先查在线设备，再把完整节点 ID 或唯一的显示名传给 `target_node`。未知、重名或离线的目标会被拒绝。`preferred_zone` 和 CLI 的 `--zone` 仅表达区域偏好。下例读取指定设备的系统版本和架构。
+
+```json
+{"name":"braid_probe_node","arguments":{"target_node":"home-mac","probe":"system_info"}}
+```
+
+探测仅接受固定的主机名、系统信息、Rust 版本或 GPU 查询，不接受自定义命令、环境或工作目录。可选的 `check_code` 仅用于公开关联标记。探测也会生成任务记录并遵循设备策略。用原任务 ID 查询回执，核对执行节点、终态和退出码。遇到审批、超时或排队，请勿重复派发。
 
 ### 6. 常用命令速查
 
 ```bash
 braid status                                         # 查看全域节点、链路类型、GPU/RAM/热模型
 braid top                                            # 打开 ratatui 实时监控面板
+braid run --target-node home-win --wait -- hostname  # 只允许指定节点执行
+braid mcp --read-only                                # 仅开放状态和固定诊断工具
 braid run --zone home --prio p2 -- cargo test        # 派发闲置收割任务（人机活跃自动礼让）
 braid agent claude "审计 src/ 的并发安全性" --wait     # 自动路由至可用 CLI Agent 节点
 braid dag run examples/dags/cross_platform_ship.json # 并行扇出/扇入多机 DAG 工作流
